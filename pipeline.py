@@ -102,7 +102,7 @@ def parse_date(raw: str) -> Optional[date]:
         elif re.fullmatch(r"\d{2}-\d{2}-\d{4}", s):
             d, m , y = s.split("-")
 
-        elif re.fullmatch(r"[A-Za-z]{3} \d{1, 2} \d{4}", s):
+        elif re.fullmatch(r"[A-Za-z]{3} \d{1,2} \d{4}", s):
             mon, d, y = s.split()
             m = MONTHS[mon.lower()]
 
