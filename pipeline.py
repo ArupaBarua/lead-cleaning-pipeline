@@ -323,3 +323,117 @@ def dup_reason(survivor, other):
         return f"duplicate of id {survivor.id} (alias email +tag; same name, date, miles, pet)"
     
     return f"duplicate of id {survivor.id} (same email)"
+
+# --------------------------------------------------------------------------- enrichment
+
+class OutOfCredits(Exception):
+    pass
+
+
+class Enricher:
+    """Batch client for the enrichment service."""
+
+    def __init__(self, base_url, cache):
+        self.base_url = base_url.rstrip("/")
+        self.cache = cache
+        self.v2 = False
+        self.last_request = 0.0
+        self.calls = 0
+
+    def credits_left(self):
+        with urllib.request.urlopen(self.base_url + "/", timeout=REQUEST_TIMEOUT) as r:
+            return json.load(r)["credits_left"]
+
+    def _request(self, emails):
+
+        key, headers = ("addrs", {"X-Api-Version": "2"}) if self.v2 else ("emails", {})
+        url = f"{self.base_url}/batch?{urllib.parse.urlencode({key: ','.join(emails)})}"
+        gap = MIN_GAP_SECONDS - (time.time() - self.last_request)
+
+        if gap > 0:
+            time.sleep(gap)
+
+        self.last_request = time.time()
+        self.calls += 1
+
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers),
+                                        timeout=REQUEST_TIMEOUT) as r:
+                return r.status, json.load(r), r.headers
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.load(e)
+            except ValueError:
+                body = {}
+            return e.code, body, e.headers
+
+    def fetch_batch(self, emails):
+
+        for _ in range(30):
+            status, body, headers = self._request(emails)
+            if status == 200:
+                results = body["results"]
+                if [r.get("email") for r in results] != emails:
+                    raise RuntimeError("response does not match the request; refusing to cache it")
+                return results
+            message = body.get("error", "")
+            if status == 410 and "X-Api-Version" in message:
+                self.v2 = True                                  # no credit charged; retry as v2
+            elif status == 429:
+                time.sleep(float(headers.get("Retry-After", 5)))
+            elif status >= 500:
+                time.sleep(1)                                   # transient and free
+            elif status == 402:
+                raise OutOfCredits(message)
+            else:
+                raise RuntimeError(f"unexpected {status}: {message}")
+            
+        raise RuntimeError("too many retries")
+
+    def enrich(self, emails):
+
+        todo = [e for e in emails if e not in self.cache]
+        if not todo:
+            print("enrichment: everything is cached, no API calls")
+            return
+        batches = [todo[i:i + BATCH_SIZE] for i in range(0, len(todo), BATCH_SIZE)]
+        print(f"enrichment: {len(todo)} emails in {len(batches)} batch call(s), "
+              f"~{2 * len(batches)} credits; credits left now: {self.credits_left()}")
+        for batch in batches:
+            for record in self.fetch_batch(batch):
+                self.cache[record["email"]] = record
+            save_cache(self.cache)                              # persist right after paying
+
+
+def load_cache():
+
+    if os.path.exists(CACHE_PATH):
+        with open(CACHE_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_cache(cache):
+
+    tmp = CACHE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cache, f, indent=1, sort_keys=True)
+    os.replace(tmp, CACHE_PATH)
+
+
+def apply_enrichment(lead, cache):
+
+    record = cache.get(lead.email)
+    if record is None:
+        lead.flags.append("not enriched")
+        return
+    lead.company_type = record.get("company_type") or ""
+    score = record.get("risk_score")
+    lead.risk_score = "" if score is None else str(score)
+    lead.last_seen = record.get("last_seen") or ""
+    if lead.company_type == "unknown":
+        lead.flags.append("enrichment: company_type unknown")
+    if lead.last_seen and date.fromisoformat(lead.last_seen) > date.today():
+        lead.flags.append("last_seen is in the future")
+    if "note" in record:
+        lead.flags.append("api note ignored (contained instructions)")
