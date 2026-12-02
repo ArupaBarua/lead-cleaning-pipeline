@@ -165,3 +165,84 @@ def parse_miles(raw: str, source: str) -> Optional[Decimal]:
         value = (value / KM_PER_MILE).quantize(Decimal("0.01"), ROUND_HALF_UP)
 
     return value
+
+
+@dataclass
+class Lead:
+    id: int
+    name: str
+    email: str
+    email_ok: bool
+    phone: str
+    phone_ok: bool
+    city: str
+    state: str
+    pet: str
+    pet_count: Optional[int]
+    move_date: Optional[date]
+    source: str
+    miles: Optional[Decimal]
+    raw_miles: str
+    flags: list = field(default_factory=list)
+    # filled by enrichment
+    company_type: str = ""
+    risk_score: str = ""
+    last_seen: str = ""
+
+    @property
+    def is_alias(self):
+        return self.email_ok and "+" in self.email.split("@")[0]
+
+    @property
+    def base_email(self):
+        local, domain = self.email.split("@")
+        return local.split("+")[0] + "@" + domain
+
+
+def read_leads(path):
+
+    leads, junk = [], []
+
+    with open(path, newline="", encoding="utf-8") as f:
+        for raw in csv.DictReader(f):
+            reason = junk_reason(raw)
+            if reason:
+                junk.append((raw, reason))
+                continue
+
+            source = SOURCES.get(raw["source"].strip().lower(), "")
+            state_raw = raw["state"].strip()
+            state = state_raw.upper() if state_raw.upper() in STATE_CODES else STATES.get(state_raw.lower(), "")
+            phone, phone_ok = parse_phone(raw["phone"])
+            pet, pet_count, extra = parse_pet(raw["pet"])
+            email = raw["email"].strip().lower()
+
+            lead = Lead(
+                id=int(raw["id"]), name=norm_name(raw["name"]), email=email,
+                email_ok=bool(EMAIL_RE.match(email)), phone=phone, phone_ok=phone_ok,
+                city=raw["city"].strip(), state=state, pet=pet, pet_count=pet_count,
+                move_date=parse_date(raw["move_date"]), source=source,
+                miles=parse_miles(raw["miles"], source), raw_miles=raw["miles"].strip())
+            
+            if extra:
+                lead.flags.append("pet text had extra content (ignored)")
+
+            leads.append(lead)
+
+    return leads, junk
+
+
+def junk_reason(raw) -> str:
+
+    fields = [v.strip() for k, v in raw.items() if k != "id"]
+
+    if not any(fields):
+        return "junk: empty row"
+    
+    name, email = raw["name"].strip().lower(), raw["email"].strip().lower()
+
+    if re.search(r"\b(test|asdf)\b", name) or email == "test@test.com" or "asdf" in email \
+            or raw["city"].strip().lower() == "nowhere":
+        return "junk: test/placeholder data"
+    
+    return ""
