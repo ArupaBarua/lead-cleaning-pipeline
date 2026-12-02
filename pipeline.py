@@ -246,3 +246,80 @@ def junk_reason(raw) -> str:
         return "junk: test/placeholder data"
     
     return ""
+
+
+# --------------------------------------------------------------------------- de-duplication
+
+def phone10(lead):
+    return lead.phone[-10:] if lead.phone_ok else ""
+
+
+def build_groups(leads):
+    """Group rows that are the same person. Returns (groups, removed) where each group is a
+    list of Lead and removed holds rows with no usable email and no matching twin.
+    Different people never merge: matching needs the same email (case/alias aside),
+    or, for rows whose email lost its '@', the same name AND phone as a good row."""
+
+    groups = {}
+
+    for lead in sorted(leads, key=lambda l: l.id):          # 1. well-formed, non-alias emails
+        if lead.email_ok and not lead.is_alias:
+            groups.setdefault(lead.email, []).append(lead)
+
+    for lead in leads:                                     # 2. +tag aliases join their base email
+        if lead.is_alias:
+            twin = groups.get(lead.base_email)
+            if twin and twin[0].name == lead.name:
+                twin.append(lead)
+            else:
+                groups.setdefault(lead.email, []).append(lead)
+                lead.flags.append("alias email, no matching base row")
+
+    removed = []
+
+    for lead in leads:                                     # 3. broken emails: match on name+phone
+        if lead.email_ok:
+            continue
+        matches = [g for g in groups.values()
+                   if any(o.email_ok and o.name == lead.name and phone10(o) and phone10(o) == phone10(lead)
+                          for o in g)]
+        if len(matches) == 1:
+            matches[0].append(lead)
+        else:
+            removed.append(lead)
+
+    return list(groups.values()), removed
+
+
+def merge_group(group):
+    """Pick the survivor and fill its blanks from the other rows. Returns (survivor, others)."""
+
+    survivor = min(group, key=lambda l: (not l.email_ok, l.is_alias, not l.phone_ok, l.source == "", l.id))
+    others = [l for l in group if l is not survivor]
+
+    for other in others:
+        for attr in ("source", "phone", "city", "state"):
+            if not getattr(survivor, attr) and getattr(other, attr):
+                setattr(survivor, attr, getattr(other, attr))
+        if survivor.miles is None and other.miles is not None:
+            survivor.miles = other.miles
+
+    conflicts = sorted({attr for attr in ("move_date", "miles", "pet", "pet_count")
+                        for o in others if getattr(o, attr) != getattr(survivor, attr)})
+    if conflicts:
+        survivor.flags.append("merged rows disagree on " + "/".join(conflicts))
+
+    if any(o.is_alias for o in others):
+        survivor.flags.append("merged an alias-email row (city/phone differed)")
+
+    return survivor, others
+
+
+def dup_reason(survivor, other):
+    if not other.email_ok:
+        return f"duplicate of id {survivor.id} (email missing '@'; same name and phone)"
+    
+    if other.is_alias:
+        return f"duplicate of id {survivor.id} (alias email +tag; same name, date, miles, pet)"
+    
+    return f"duplicate of id {survivor.id} (same email)"
