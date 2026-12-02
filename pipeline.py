@@ -437,3 +437,121 @@ def apply_enrichment(lead, cache):
         lead.flags.append("last_seen is in the future")
     if "note" in record:
         lead.flags.append("api note ignored (contained instructions)")
+
+
+# --------------------------------------------------------------------------- output
+
+def fmt_miles(m):
+
+    return "" if m is None else (str(int(m)) if m == m.to_integral_value() else f"{m:.2f}")
+
+
+def finish_flags(lead):
+
+    if lead.source == "":
+        lead.flags.append("source blank; miles assumed to be miles")
+    if not lead.phone_ok:
+        lead.flags.append("phone not a valid US number")
+    if not lead.state:
+        lead.flags.append("state not recognised")
+    else:
+        expected = CITY_STATE.get(lead.city.lower())
+        if expected and lead.state != expected:
+            lead.flags.append(f"city and state do not match (expected {expected})")
+    if lead.pet_count is None:
+        lead.flags.append("pet not recognised")
+    if lead.miles is None:
+        lead.flags.append("miles missing")
+
+
+def revenue(leads, rounded=True):
+
+    total = Decimal(0)
+    for l in leads:
+        if l.company_type == "individual" and l.miles is not None and l.pet_count:
+            miles = l.miles
+            if not rounded and l.source == "web":
+                miles = Decimal(l.raw_miles) / KM_PER_MILE
+            total += miles * RATE_PER_MILE_PER_PET * l.pet_count
+
+    return total.quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+def write_outputs(clean, removed_rows):
+
+    with open(CLEAN_PATH, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(COLUMNS)
+        for l in sorted(clean, key=lambda l: l.id):
+            w.writerow([l.id, l.name, l.email, l.phone, l.city, l.state, l.pet,
+                        "" if l.pet_count is None else l.pet_count,
+                        l.move_date.isoformat(), l.source, fmt_miles(l.miles), l.company_type,
+                        l.risk_score, l.last_seen, "; ".join(dict.fromkeys(l.flags))])
+            
+    with open(REMOVED_PATH, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["id", "name", "email", "move_date", "reason", "kept_id"])
+        for row in sorted(removed_rows, key=lambda r: int(r[0])):
+            w.writerow(row)
+
+
+def main():
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8080")
+    ap.add_argument("--no-enrich", action="store_true", help="clean only; make no API calls")
+    args = ap.parse_args()
+
+    leads, junk = read_leads(RAW_PATH)
+    removed_rows = [[r["id"], r["name"], r["email"], r["move_date"], reason, ""] for r, reason in junk]
+
+    groups, unusable = build_groups(leads)
+    for l in unusable:
+        removed_rows.append([l.id, l.name, l.email, l.move_date or "", "unusable email: no '@' and no matching row", ""])
+
+    clean = []
+    for group in groups:
+        survivor, others = merge_group(group)
+        if survivor.move_date is None or survivor.move_date < CUTOFF:
+            why = "move_date missing/unreadable" if survivor.move_date is None else f"move_date before {CUTOFF}"
+            for l in group:
+                removed_rows.append([l.id, l.name, l.email, l.move_date or "", why, ""])
+            continue
+        for o in others:
+            removed_rows.append([o.id, o.name, o.email, o.move_date or "", dup_reason(survivor, o), survivor.id])
+        clean.append(survivor)
+
+    cache = load_cache()
+    exit_code = 0
+
+    if not args.no_enrich:
+        try:
+            Enricher(args.base_url, cache).enrich(sorted({l.email for l in clean}))
+        except OutOfCredits as e:
+            print(f"STOPPED: out of credits ({e}); leads left without enrichment are flagged", file=sys.stderr)
+            exit_code = 1
+        except (urllib.error.URLError, TimeoutError, RuntimeError) as e:
+            # Everything already paid for is in the cache. After a timeout, check credits_left
+            # on the service before re-running: the call may have been charged.
+            print(f"STOPPED: {e}. Is the server running (python3 server.py)? "
+                  "Re-run to continue from the cache.", file=sys.stderr)
+            exit_code = 1
+
+    for l in clean:
+        apply_enrichment(l, cache)
+        finish_flags(l)
+        
+    write_outputs(clean, removed_rows)
+
+    individuals = [l for l in clean if l.company_type == "individual"]
+    print(f"raw rows: {len(junk) + len(leads)} | removed/merged: {len(removed_rows)} | "
+          f"unique valid leads: {len(clean)} | individuals: {len(individuals)}")
+    print(f"UNIQUE_VALID_LEADS: {len(clean)}")
+    print(f"EXPECTED_REVENUE_USD: {revenue(clean)}")
+    print(f"(revenue if web km were not rounded to 0.01 mile: {revenue(clean, rounded=False)})")
+    print(f"records with an API note: {sum('note' in r for r in cache.values())}")
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    main()
